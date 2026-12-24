@@ -1,5 +1,5 @@
 'use strict';
-const PUBLIC_APP={"clientId":"","appSlug":""};
+const PUBLIC_APP={"clientId":"Iv23li2WVVts5lOIPC0x","appSlug":"gitobs-sync"};
 const Core=(()=>{const module={exports:{}};
 'use strict';
 const LIMIT=5*1024*1024,MAX_FILES=10000,MAX_CHANGES=500,BACKUPS='GO Sync Backups',PREFIX='Vault/';

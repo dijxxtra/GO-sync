@@ -74,7 +74,7 @@ function world(){
     await init();const p=new mod.exports();const values=new Map();
     p.app={vault:new FakeVault(),secretStorage:{getSecret:k=>values.get(k)||null,setSecret:(k,v)=>values.set(k,v)}};
     p.settings={clientId:'Iv1.123456789',appSlug:'mock-app',userId:5,login:'owner',repoId:101,repoName:'owner/notes',branch:'main',baseline:[],baselineScope:'',readyScope:'',automatic:false};
-    p.storeBundle({clientId:'Iv1.123456789',access:'mock-access',refresh:'mock-refresh',expiresAt:Date.now()+3600000,refreshExpiresAt:Date.now()+10000000});
+    p.storeBundle({clientId:p.effectiveClientId(),access:'mock-access',refresh:'mock-refresh',expiresAt:Date.now()+3600000,refreshExpiresAt:Date.now()+10000000});
     p.alive=true;p.busy=false;p.authState=null;return p;
   }
   return {device,repo,installation,calls,get commitCount(){return commitCount;},get head(){return head;},get tree(){return trees.get(commits.get(head).tree.sha);},race:()=>{raceOnPatch=true;},truncate:()=>{truncated=true;}};
