@@ -15,9 +15,11 @@ test('conflicts not silently overwritten',()=>{
   assert.equal(pick(m(['note.md',e('a')]),m(['note.md',e('b')]),m(['note.md','old'])),'conflict');
   assert.equal(pick(m(['note.md',e('a')]),m(['note.md',e('a')]),m()),'same');
 });
-test('no automatic deletion or restoration',()=>{
-  assert.equal(pick(m(),m(['note.md',e('b')]),m(['note.md','b'])),'missing');
+test('safe bidirectional deletion and delete-vs-edit conflict',()=>{
+  assert.equal(pick(m(),m(['note.md',e('b')]),m(['note.md','b'])),'delete-remote');
   assert.equal(pick(m(['note.md',e('b')]),m(),m(['note.md','old'])),'missing');
+  assert.equal(pick(m(['note.md',e('b')]),m(),m(['note.md','b'])),'delete-local');
+  assert.equal(pick(m(),m(['note.md',e('b')]),m(['note.md','old'])),'missing');
   assert.equal(pick(m(),m(),m(['note.md','old'])),'forget');
 });
 test('large/unsupported collision blocked',()=>assert.equal(pick(m(['note.md',e('a')]),m(),m(),new Set(['note.md'])),'blocked'));
@@ -61,3 +63,12 @@ test('refresh rotates without client secret',async()=>{
   await assert.rejects(D.refresh(req,'Iv1.123456789',old,()=>6000),/истёк/);
 });
 
+
+test('automatic deletion must be opted in and bulk deletes require preview',()=>{
+ const del=n=>Array.from({length:n},()=>({kind:'delete-local'}));
+ assert.equal(C.autoDeletionSafe(del(1),{size:20},false),false);
+ assert.equal(C.autoDeletionSafe(del(1),{size:20},true),true);
+ assert.equal(C.autoDeletionSafe(del(11),{size:100},true),false);
+ assert.equal(C.autoDeletionSafe(del(5),{size:6},true),false);
+ assert.equal(C.autoDeletionSafe([],new Map(),false),true);
+});

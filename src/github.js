@@ -120,6 +120,15 @@ class GitHub {
     const r=await this.ensureHead(s),base=repositoryPath(r),updates=[];
     // Create Git blobs and one commit; the branch is moved forward only once.
     for(const a of uploads){
+      if(a.kind==='delete-remote'){
+        if(!C.supported(a.path)||a.local||!a.remote||a.remote.hash!==a.base)C.fail('Небезопасное удаление: '+a.path);
+        await local.read(a.path,null);
+        const previous=await this.download(s,a.remote,a.path);
+        await local.saveBackup(a.path,previous,a.remote.hash,'remote-deleted');
+        await local.read(a.path,null);
+        updates.push({path:C.PREFIX+a.path,mode:'100644',type:'blob',sha:null});
+        continue;
+      }
       if(!C.supported(a.path)||!a.local)C.fail('Недопустимый путь записи.');
       const data=await local.read(a.path,a.local);
       if(a.remote){const previous=await this.download(s,a.remote,a.path);await local.saveBackup(a.path,previous,a.remote.hash,'remote-before');}
@@ -135,6 +144,7 @@ class GitHub {
     const commit=await this.api(base+'/git/commits','POST',{message:'GO Sync: synchronize vault',tree:shaOK(newTree.sha),parents:[s.head]});
     const newHead=shaOK(commit.sha);
     // Ref update is fast-forward only (force:false). Concurrent commits cannot be overwritten.
+    for(const a of uploads)await local.read(a.path,a.local);
     await this.ensureHead(s);
     const ref=await this.api(base+'/git/refs/'+branchPath(s.branch),'PATCH',{sha:newHead,force:false});
     if(ref.object?.sha!==newHead)C.fail('GitHub не подтвердил новую вершину ветки.');

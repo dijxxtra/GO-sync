@@ -24,7 +24,7 @@ function plan(local,remote,base,blocked=new Set()){
     const l=local.get(path),r=remote.get(path),b=base.get(path);let kind;
     if(blocked.has(path)||!supported(path))kind='blocked';
     else if(!l&&!r)kind='forget';
-    else if(!l||!r)kind=b?'missing':(l?'upload':'download');
+    else if(!l||!r)kind=!b?(l?'upload':'download'):(l?(l.hash===b?'delete-local':'missing'):(r.hash===b?'delete-remote':'missing'));
     else if(l.hash===r.hash)kind='same';
     else if(!b)kind='conflict';
     else if(l.hash===b)kind='download';
@@ -33,6 +33,8 @@ function plan(local,remote,base,blocked=new Set()){
     return {path,kind,local:l||null,remote:r||null,base:b||null};
   });
 }
+function isDeletion(a){return a.kind==='delete-local'||a.kind==='delete-remote';}
+function autoDeletionSafe(actions,base,enabled){const n=actions.filter(isDeletion).length;return !n||(enabled===true&&n<=10&&(n<=3||n*2<=base.size));}
 function baselineFrom(data){const m=new Map();if(Array.isArray(data))for(const e of data)if(Array.isArray(e)&&supported(e[0])&&HASH.test(e[1]))m.set(e[0],e[1]);return m;}
 function signature(actions){return JSON.stringify(actions.map(a=>[a.path,a.kind,a.local?.hash??null,a.remote?.hash??null,a.base]));}
 async function gitHash(data){
@@ -49,5 +51,5 @@ function fromBase64(s){
   const raw=atob(clean),out=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)out[i]=raw.charCodeAt(i);if(!bytesOK(out.length))fail('Файл больше 5 МиБ.');return out.buffer;
 }
 function backupPath(path,hash,label){const [dir,name]=parentName(path),dot=name.lastIndexOf('.'),stem=(dot>0?name.slice(0,dot):name).slice(0,100),ext=dot>0?name.slice(dot):'';return BACKUPS+'/'+(dir?dir+'/':'')+stem+'.'+label+'-'+hash.slice(0,24)+ext;}
-module.exports={LIMIT,MAX_FILES,MAX_CHANGES,BACKUPS,PREFIX,HASH,segmentOK,key,ignored,safePath,supported,bytesOK,parentName,fail,addPath,assertTreeCompatible,plan,baselineFrom,signature,gitHash,toBase64,fromBase64,backupPath};
+module.exports={LIMIT,MAX_FILES,MAX_CHANGES,BACKUPS,PREFIX,HASH,segmentOK,key,ignored,safePath,supported,bytesOK,parentName,fail,addPath,assertTreeCompatible,plan,isDeletion,autoDeletionSafe,baselineFrom,signature,gitHash,toBase64,fromBase64,backupPath};
 

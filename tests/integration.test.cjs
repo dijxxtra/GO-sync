@@ -14,6 +14,7 @@ class FakeVault{
   async createFolder(p){if(this.map.has(p))throw Error('already exists');const f=new TFolder(p);this.map.set(p,f);return f;}
   async createBinary(p,b){if(this.map.has(p))throw Error('already exists');const f=new TFile(p,b);this.map.set(p,f);return f;}
   async readBinary(f){return f.data.slice(0);}
+  async trash(f,system){assert.equal(system,false);assert.equal(this.map.get(f.path),f);this.map.delete(f.path);this.map.set('.trash/'+f.path,new TFile('.trash/'+f.path,f.data));}
   async modifyBinary(f,b){f.data=b.slice(0);f.stat.size=b.byteLength;}
 }
 class FakePlugin{async saveData(x){this.saved=structuredClone(x);}}
@@ -55,7 +56,7 @@ function world(){
     if(sub==='/git/blobs'&&method==='POST'){const j=JSON.parse(req.body);assert.equal(j.encoding,'base64');const sha=await addBlob(C.fromBase64(j.content));return response(201,{sha});}
     if(sub==='/git/trees'&&method==='POST'){
       const j=JSON.parse(req.body),m=new Map(trees.get(j.base_tree));
-      for(const row of j.tree){assert.ok(row.path.startsWith('Vault/'));assert.equal(row.mode,'100644');assert.equal(row.type,'blob');assert.ok(blobs.has(row.sha));m.set(row.path,{sha:row.sha,size:blobs.get(row.sha).byteLength,mode:row.mode,type:row.type});}
+      for(const row of j.tree){assert.ok(row.path.startsWith('Vault/'));assert.equal(row.mode,'100644');assert.equal(row.type,'blob');if(row.sha===null){assert.ok(m.has(row.path));m.delete(row.path);continue;}assert.ok(blobs.has(row.sha));m.set(row.path,{sha:row.sha,size:blobs.get(row.sha).byteLength,mode:row.mode,type:row.type});}
       const sha=obj();trees.set(sha,m);return response(201,{sha});
     }
     if(sub==='/git/commits'&&method==='POST'){const j=JSON.parse(req.body),sha=obj();assert.ok(trees.has(j.tree));assert.equal(j.parents.length,1);commits.set(sha,{sha,tree:{sha:j.tree},parents:j.parents});return response(201,{sha});}
@@ -94,7 +95,7 @@ test('two devices, single commit for multiple files, binary, edits, conflict and
   await sync(a);const prev=w.commitCount,c=await sync(b);assert.equal(c.actions.find(x=>x.path==='Сети/IP.md').kind,'conflict');assert.equal(w.commitCount,prev);assert.equal(await file(b,'Сети/IP.md'),'B');
   const backup=[...b.app.vault.map.keys()].find(x=>x.includes('remote-conflict-'));assert.ok(backup);assert.equal(await file(b,backup),'A');
   const resolve=await b.snapshot();await b.apply(resolve,new Map([['Сети/IP.md','upload']]));await sync(a);assert.equal(await file(a,'Сети/IP.md'),'B');
-  b.app.vault.map.delete('Сети/IP.md');const missing=await sync(b);assert.equal(missing.actions.find(x=>x.path==='Сети/IP.md').kind,'missing');assert.equal(b.app.vault.getAbstractFileByPath('Сети/IP.md'),null);assert.ok(w.tree.has('Vault/Сети/IP.md'));
+  b.app.vault.map.delete('Сети/IP.md');const missing=await sync(b);assert.equal(missing.actions.find(x=>x.path==='Сети/IP.md').kind,'delete-remote');assert.equal(b.app.vault.getAbstractFileByPath('Сети/IP.md'),null);assert.equal(w.tree.has('Vault/'+'Сети/IP.md'),false);await sync(a);assert.equal(a.app.vault.getAbstractFileByPath('Сети/IP.md'),null);
   assert.ok(w.calls.filter(x=>x.method==='PATCH').every(x=>JSON.parse(x.body).force===false));
   assert.equal(w.calls.some(x=>x.method==='DELETE'),false);
 });
@@ -123,3 +124,76 @@ test('token stored as secret, not in settings',async()=>{
 
 
 test('successful ref update tolerates one stale read without another commit',async()=>{const w=world(),p=await w.device();await p.app.vault.createBinary('note.md',text('fresh'));w.stale();await sync(p);assert.equal(w.commitCount,1);assert.equal(await file(p,'note.md'),'fresh');assert.ok(w.tree.has('Vault/note.md'));const reads=w.calls.filter(x=>x.method==='GET');assert.ok(reads.every(x=>x.nonce));assert.equal(new Set(reads.map(x=>x.nonce)).size,reads.length);});
+
+test('deletions propagate both ways with independent recoverable backups and no resurrection',async()=>{
+ const w=world(),a=await w.device(),b=await w.device();
+ await a.app.vault.createBinary('first.md',text('first'));
+ await a.app.vault.createBinary('second.md',text('second'));
+ await sync(a);await sync(b);
+ await a.app.vault.trash(a.app.vault.getAbstractFileByPath('first.md'),false);
+ await b.app.vault.trash(b.app.vault.getAbstractFileByPath('second.md'),false);
+ await sync(a);const p=await sync(b);assert.equal(p.actions.find(x=>x.path==='first.md').kind,'delete-local');
+ await sync(a);assert.equal(w.tree.has('README.md'),true);
+ for(const d of [a,b])for(const f of ['first.md','second.md'])assert.equal(d.app.vault.getAbstractFileByPath(f),null);
+ assert.equal(w.tree.has('Vault/first.md'),false);assert.equal(w.tree.has('Vault/second.md'),false);
+ for(const d of [a,b]){const backups=[...d.app.vault.map.keys()].filter(x=>x.startsWith('GO Sync Backups/')&&x.includes('-deleted-'));assert.equal(backups.length,2);assert.deepEqual((await d.snapshot()).actions,[]);}
+ assert.equal(w.calls.filter(x=>x.method==='PATCH').every(x=>JSON.parse(x.body).force===false),true);
+});
+test('delete-vs-edit never deletes changed survivor, explicit restoration works',async()=>{
+ const w=world(),a=await w.device(),b=await w.device();
+ await a.app.vault.createBinary('note.md',text('base'));await sync(a);await sync(b);
+ await a.app.vault.trash(a.app.vault.getAbstractFileByPath('note.md'),false);
+ await b.app.vault.modifyBinary(b.app.vault.getAbstractFileByPath('note.md'),text('edited'));await sync(b);
+ const plan=await a.snapshot();assert.equal(plan.actions.find(x=>x.path==='note.md').kind,'missing');await a.execute(plan,false);
+ assert.equal(a.app.vault.getAbstractFileByPath('note.md'),null);assert.ok(w.tree.has('Vault/note.md'));
+ await a.apply(await a.snapshot(),new Map([['note.md','download']]));assert.equal(await file(a,'note.md'),'edited');
+ await a.app.vault.trash(a.app.vault.getAbstractFileByPath('note.md'),false);await sync(a);
+ await b.app.vault.modifyBinary(b.app.vault.getAbstractFileByPath('note.md'),text('new local'));
+ const reverse=await b.snapshot();assert.equal(reverse.actions.find(x=>x.path==='note.md').kind,'missing');await b.execute(reverse,false);
+ assert.equal(await file(b,'note.md'),'new local');assert.equal(w.tree.has('Vault/note.md'),false);
+});
+test('skip, restore and stale deletion previews preserve content',async()=>{
+ const w=world(),a=await w.device(),b=await w.device();
+ await a.app.vault.createBinary('note.md',text('a'));await sync(a);await sync(b);
+ await a.app.vault.trash(a.app.vault.getAbstractFileByPath('note.md'),false);
+ await a.apply(await a.snapshot(),new Map([['note.md','skip']]));assert.ok(w.tree.has('Vault/note.md'));
+ await a.apply(await a.snapshot(),new Map([['note.md','download']]));assert.equal(await file(a,'note.md'),'a');
+ await a.app.vault.trash(a.app.vault.getAbstractFileByPath('note.md'),false);
+ const old=await a.snapshot();await a.app.vault.createBinary('note.md',text('recreated'));
+ await a.apply(old);assert.ok(w.tree.has('Vault/note.md'));assert.equal(await file(a,'note.md'),'recreated');
+});
+test('auto deletion opt-in only, remote race keeps baseline and backup',async()=>{
+ const w=world(),a=await w.device();await a.app.vault.createBinary('note.md',text('a'));await sync(a);
+ await a.app.vault.trash(a.app.vault.getAbstractFileByPath('note.md'),false);
+ a.settings.automatic=true;await a.auto();assert.ok(w.tree.has('Vault/note.md'));assert.equal(a.settings.automatic,false);
+ a.settings.automatic=true;a.settings.automaticDeletes=true;w.race();await a.auto();
+ assert.ok(w.tree.has('Vault/note.md'));assert.equal(a.settings.baseline.length,1);
+ assert.equal([...a.app.vault.map.keys()].some(x=>x.includes('remote-deleted-')),true);
+});
+
+test('verified backup is mandatory before either deletion',async()=>{
+ const w=world(),a=await w.device(),b=await w.device();
+ await a.app.vault.createBinary('note.md',text('a'));await sync(a);await sync(b);
+ await a.app.vault.trash(a.app.vault.getAbstractFileByPath('note.md'),false);
+ const old=a.app.vault.createBinary.bind(a.app.vault);
+ a.app.vault.createBinary=async(p,x)=>{if(p.startsWith('GO Sync Backups/'))throw Error('backup failed');return old(p,x);};
+ await assert.rejects(sync(a),/backup failed/);assert.ok(w.tree.has('Vault/note.md'));assert.equal(a.settings.baseline.length,1);
+ a.app.vault.createBinary=old;await sync(a);
+ const bOld=b.app.vault.createBinary.bind(b.app.vault);
+ b.app.vault.createBinary=async(p,x)=>bOld(p,p.startsWith('GO Sync Backups/')?text('corrupt'):x);
+ await assert.rejects(sync(b));assert.equal(await file(b,'note.md'),'a');assert.equal(b.settings.baseline.length,1);
+});
+test('opt-in automatic deletion succeeds, leaving backup and clean next plan',async()=>{
+ const w=world(),a=await w.device(),b=await w.device();
+ await a.app.vault.createBinary('note.md',text('a'));await sync(a);await sync(b);
+ a.settings.automatic=true;a.settings.automaticDeletes=true;b.settings.automatic=true;b.settings.automaticDeletes=true;
+ await a.app.vault.trash(a.app.vault.getAbstractFileByPath('note.md'),false);
+ await a.auto();assert.equal(w.tree.has('Vault/note.md'),false);assert.equal(a.settings.automatic,true);
+ await b.auto();assert.equal(b.app.vault.getAbstractFileByPath('note.md'),null);assert.equal(b.settings.automatic,true);
+ assert.deepEqual((await b.snapshot()).actions,[]);
+});
+test('a different device with a fresh empty vault downloads rather than deletes',async()=>{
+ const w=world(),a=await w.device(),fresh=await w.device();
+ await a.app.vault.createBinary('note.md',text('a'));await sync(a);
+ const s=await fresh.snapshot();assert.equal(s.actions[0].kind,'download');await fresh.execute(s,false);assert.equal(await file(fresh,'note.md'),'a');
+});

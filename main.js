@@ -27,7 +27,7 @@ function plan(local,remote,base,blocked=new Set()){
     const l=local.get(path),r=remote.get(path),b=base.get(path);let kind;
     if(blocked.has(path)||!supported(path))kind='blocked';
     else if(!l&&!r)kind='forget';
-    else if(!l||!r)kind=b?'missing':(l?'upload':'download');
+    else if(!l||!r)kind=!b?(l?'upload':'download'):(l?(l.hash===b?'delete-local':'missing'):(r.hash===b?'delete-remote':'missing'));
     else if(l.hash===r.hash)kind='same';
     else if(!b)kind='conflict';
     else if(l.hash===b)kind='download';
@@ -36,6 +36,8 @@ function plan(local,remote,base,blocked=new Set()){
     return {path,kind,local:l||null,remote:r||null,base:b||null};
   });
 }
+function isDeletion(a){return a.kind==='delete-local'||a.kind==='delete-remote';}
+function autoDeletionSafe(actions,base,enabled){const n=actions.filter(isDeletion).length;return !n||(enabled===true&&n<=10&&(n<=3||n*2<=base.size));}
 function baselineFrom(data){const m=new Map();if(Array.isArray(data))for(const e of data)if(Array.isArray(e)&&supported(e[0])&&HASH.test(e[1]))m.set(e[0],e[1]);return m;}
 function signature(actions){return JSON.stringify(actions.map(a=>[a.path,a.kind,a.local?.hash??null,a.remote?.hash??null,a.base]));}
 async function gitHash(data){
@@ -52,7 +54,7 @@ function fromBase64(s){
   const raw=atob(clean),out=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)out[i]=raw.charCodeAt(i);if(!bytesOK(out.length))fail('Файл больше 5 МиБ.');return out.buffer;
 }
 function backupPath(path,hash,label){const [dir,name]=parentName(path),dot=name.lastIndexOf('.'),stem=(dot>0?name.slice(0,dot):name).slice(0,100),ext=dot>0?name.slice(dot):'';return BACKUPS+'/'+(dir?dir+'/':'')+stem+'.'+label+'-'+hash.slice(0,24)+ext;}
-module.exports={LIMIT,MAX_FILES,MAX_CHANGES,BACKUPS,PREFIX,HASH,segmentOK,key,ignored,safePath,supported,bytesOK,parentName,fail,addPath,assertTreeCompatible,plan,baselineFrom,signature,gitHash,toBase64,fromBase64,backupPath};
+module.exports={LIMIT,MAX_FILES,MAX_CHANGES,BACKUPS,PREFIX,HASH,segmentOK,key,ignored,safePath,supported,bytesOK,parentName,fail,addPath,assertTreeCompatible,plan,isDeletion,autoDeletionSafe,baselineFrom,signature,gitHash,toBase64,fromBase64,backupPath};
 
 
 return module.exports;})();
@@ -230,6 +232,15 @@ class GitHub {
     const r=await this.ensureHead(s),base=repositoryPath(r),updates=[];
     // Create Git blobs and one commit; the branch is moved forward only once.
     for(const a of uploads){
+      if(a.kind==='delete-remote'){
+        if(!C.supported(a.path)||a.local||!a.remote||a.remote.hash!==a.base)C.fail('Небезопасное удаление: '+a.path);
+        await local.read(a.path,null);
+        const previous=await this.download(s,a.remote,a.path);
+        await local.saveBackup(a.path,previous,a.remote.hash,'remote-deleted');
+        await local.read(a.path,null);
+        updates.push({path:C.PREFIX+a.path,mode:'100644',type:'blob',sha:null});
+        continue;
+      }
       if(!C.supported(a.path)||!a.local)C.fail('Недопустимый путь записи.');
       const data=await local.read(a.path,a.local);
       if(a.remote){const previous=await this.download(s,a.remote,a.path);await local.saveBackup(a.path,previous,a.remote.hash,'remote-before');}
@@ -245,6 +256,7 @@ class GitHub {
     const commit=await this.api(base+'/git/commits','POST',{message:'GO Sync: synchronize vault',tree:shaOK(newTree.sha),parents:[s.head]});
     const newHead=shaOK(commit.sha);
     // Ref update is fast-forward only (force:false). Concurrent commits cannot be overwritten.
+    for(const a of uploads)await local.read(a.path,a.local);
     await this.ensureHead(s);
     const ref=await this.api(base+'/git/refs/'+branchPath(s.branch),'PATCH',{sha:newHead,force:false});
     if(ref.object?.sha!==newHead)C.fail('GitHub не подтвердил новую вершину ветки.');
@@ -263,8 +275,8 @@ class GitHub {
 
 /* GO Sync GitHub — desktop/mobile Obsidian plugin. */
 const {Plugin,PluginSettingTab,Setting,Modal,Notice,TFile,TFolder}=require('obsidian');
-const DEFAULT={clientId:'',appSlug:'',userId:0,login:'',repoId:0,repoName:'',branch:'',baselineScope:'',baseline:[],readyScope:'',automatic:false};
-const LABEL={upload:'Загрузить в GitHub',download:'Скачать на устройство',same:'Без изменений',conflict:'Конфликт',missing:'Файл удалён на одной стороне',blocked:'Пропущено: неподдерживаемый тип / размер',forget:'Забыть запись о файле'};
+const DEFAULT={clientId:'',appSlug:'',userId:0,login:'',repoId:0,repoName:'',branch:'',baselineScope:'',baseline:[],readyScope:'',automatic:false,automaticDeletes:false};
+const LABEL={'delete-local':'Удалить на устройстве','delete-remote':'Удалить в GitHub',upload:'Загрузить в GitHub',download:'Скачать на устройство',same:'Без изменений',conflict:'Конфликт',missing:'Конфликт: удаление / изменение',blocked:'Пропущено: неподдерживаемый тип / размер',forget:'Забыть запись о файле'};
 class Local {
   constructor(vault){this.v=vault;}
   async snapshot(){
@@ -301,7 +313,19 @@ class Local {
   async saveBackup(path,data,hash,label){
     const dest=C.backupPath(path,hash,label),old=this.v.getAbstractFileByPath(dest);
     if(old){if(!(old instanceof TFile)||await C.gitHash(await this.v.readBinary(old))!==hash)C.fail('Не совпадает резервная копия: '+dest);return dest;}
-    await this.ensureParents(dest);await this.v.createBinary(dest,data);return dest;
+    await this.ensureParents(dest);await this.v.createBinary(dest,data);
+    await this.read(dest,{hash});return dest;
+  }
+  async remove(path,expected,verifyRemote){
+    if(!C.supported(path)||!expected)C.fail('Небезопасное удаление: '+path);
+    const before=await this.read(path,expected);
+    await this.saveBackup(path,before,expected.hash,'local-deleted');
+    await verifyRemote();
+    await this.read(path,expected);
+    const f=this.v.getAbstractFileByPath(path);
+    if(!(f instanceof TFile))C.fail('Файл изменился перед удалением: '+path);
+    await this.v.trash(f,false);
+    await this.read(path,null);
   }
   async write(path,data,expected){
     if(!C.supported(path)||!C.bytesOK(data.byteLength))C.fail('Небезопасный путь или размер: '+path);
@@ -347,11 +371,17 @@ class PlanModal extends Modal {
     el.createEl('p',{text:this.snapshot.remote.repo.full_name+' · '+this.snapshot.remote.branch+' · приватный'});
     const summary={};for(const a of actions)summary[a.kind]=(summary[a.kind]||0)+1;
     el.createEl('p',{text:Object.entries(summary).map(([k,n])=>LABEL[k]+': '+n).join(' · ')||'Нет изменений.'});
-    el.createEl('p',{text:'Удаления не передаются. Перед заменой создаётся локальная резервная копия. Загрузка создаёт один Git-коммит; force push не используется.',cls:'go-sync-warning'});
+    el.createEl('p',{text:'Удаления показаны в плане. Перед удалением сохраняется проверенная резервная копия; локальные файлы перемещаются в .trash, GitHub сохраняет историю. При конфликте изменения и удаления файл не удаляется.',cls:'go-sync-warning'});
     const list=el.createDiv({cls:'go-sync-plan'}),changed=actions.filter(a=>a.kind!=='same');
     for(const a of changed.slice(0,C.MAX_CHANGES)){
       const row=list.createDiv({cls:'go-sync-row',text:LABEL[a.kind]+' — '+a.path});
-      if(a.kind==='conflict'||a.kind==='missing'){
+      if(C.isDeletion(a)){
+        const select=row.createEl('select');
+        select.createEl('option',{value:'',text:'Удалить по плану'});
+        select.createEl('option',{value:'skip',text:'Не удалять сейчас'});
+        select.createEl('option',{value:a.kind==='delete-local'?'upload':'download',text:'Восстановить на другой стороне'});
+        select.onchange=()=>{if(select.value)decisions.set(a.path,select.value);else decisions.delete(a.path);};
+      }else if(a.kind==='conflict'||a.kind==='missing'){
         const select=row.createEl('select');select.createEl('option',{value:'',text:a.kind==='conflict'?'Не перезаписывать, сохранить копию':'Не менять'});
         if(a.local)select.createEl('option',{value:'upload',text:'Локальная версия → GitHub'});
         if(a.remote)select.createEl('option',{value:'download',text:'Версия GitHub → устройство'});
@@ -370,8 +400,8 @@ class Settings extends PluginSettingTab {
   constructor(app,p){super(app,p);this.p=p;}
   display(){
     const el=this.containerEl;el.empty();const p=this.p,s=p.settings;
-    el.createEl('h2',{text:'GO Sync GitHub 0.1.0'});
-    el.createEl('p',{text:'Локальное тестовое хранилище ↔ приватный репозиторий GitHub. Максимум 5 МиБ на файл. Не синхронизируются .obsidian, секреты и видео.'});
+    el.createEl('h2',{text:'GO Sync GitHub 1.0.0'});
+    el.createEl('p',{text:'Локальное хранилище ↔ приватный репозиторий GitHub. Максимум 5 МиБ на файл. Не синхронизируются .obsidian, резервные копии и видео. Не храни пароли в заметках.'});
     const status=p.bundle()?('GitHub: '+(s.login||'сеанс сохранён')):'GitHub: не подключён';
     el.createEl('p',{text:status,cls:'go-sync-status'});
     const extra=el.createEl('details');extra.createEl('summary',{text:'Настройки разработчика GitHub App'});extra.open=!p.effectiveClientId();
@@ -390,7 +420,8 @@ class Settings extends PluginSettingTab {
     new Setting(el).setName('Установка GitHub App').setDesc('Разреши доступ только к отдельному выбранному репозиторию (Only select repositories).').addButton(b=>b.setButtonText('Установить приложение').setDisabled(!Device.slugOK(p.effectiveSlug())).onClick(()=>window.open('https://github.com/apps/'+p.effectiveSlug()+'/installations/new','_external')));
     new Setting(el).setName('Репозиторий').setDesc(s.repoName?s.repoName+' · '+s.branch:'Не выбран.').addButton(b=>b.setButtonText('Найти и выбрать').setDisabled(!p.bundle()).onClick(()=>p.chooseRepo()));
     new Setting(el).setName('Синхронизация').setDesc('Первый план требуется подтвердить вручную.').addButton(b=>b.setButtonText('Предпросмотр').setCta().onClick(()=>p.preview()));
-    new Setting(el).setName('Автосинхронизация').setDesc('При открытии и раз в 5 минут, пока Obsidian на переднем плане. Отключается при конфликте, удалении или пропуске.').addToggle(t=>t.setValue(s.automatic).setDisabled(!s.readyScope||!s.repoId).onChange(async v=>{if(p.busy||p.authState)return;s.automatic=v;await p.saveSettings();}));
+    new Setting(el).setName('Автосинхронизация').setDesc('При запуске и каждые 5 минут, пока Obsidian активен. При конфликте или опасном плане останавливается.').addToggle(t=>t.setValue(s.automatic).setDisabled(!s.readyScope||!s.repoId).onChange(async v=>{if(p.busy||p.authState)return;s.automatic=v;await p.saveSettings();this.display();}));
+    new Setting(el).setName('Автоматическое удаление').setDesc('По умолчанию выключено: удаление требует ручного плана. Если включить, только ранее синхронизированные неизменённые файлы удаляются автоматически, с резервной копией. Массовое удаление всегда требует проверки.').addToggle(t=>t.setValue(s.automaticDeletes===true).setDisabled(!s.automatic||!s.readyScope).onChange(async v=>{if(p.busy||p.authState)return;s.automaticDeletes=v;await p.saveSettings();}));
     el.createEl('p',{text:'Статус: '+p.status,cls:'go-sync-status'});
   }
 }
@@ -411,7 +442,7 @@ class GoSyncGitHub extends Plugin {
   bundle(){try{const b=JSON.parse(this.app.secretStorage.getSecret(TOKEN_KEY)||'{}');return b?.access&&b.clientId===this.effectiveClientId()?b:null;}catch{return null;}}
   storeBundle(b){this.app.secretStorage.setSecret(TOKEN_KEY,JSON.stringify(b));}
   clearBundle(){this.app.secretStorage.setSecret(TOKEN_KEY,'{}');}
-  resetRepo(){Object.assign(this.settings,{repoId:0,repoName:'',branch:'',baseline:[],baselineScope:'',readyScope:'',automatic:false});}
+  resetRepo(){Object.assign(this.settings,{repoId:0,repoName:'',branch:'',baseline:[],baselineScope:'',readyScope:'',automatic:false,automaticDeletes:false});}
   async saveSettings(){await this.saveData(this.settings);}
   tell(message){this.status=message;new Notice('GO Sync: '+message,8000);}
   updateUI(){if(this.settingTab?.containerEl?.isConnected)this.settingTab.display();}
@@ -450,7 +481,7 @@ class GoSyncGitHub extends Plugin {
         this.cancelLogin();
         // Keep token only in SecretStorage; identify the account before enabling sync.
         this.storeBundle({...result.bundle,clientId:state.clientId});
-        this.settings.automatic=false;this.settings.readyScope='';
+        this.settings.automatic=false;this.settings.automaticDeletes=false;this.settings.readyScope='';
         try{
           const u=await this.github().identity();
           if(this.settings.userId!==u.id)this.resetRepo();
@@ -498,7 +529,8 @@ class GoSyncGitHub extends Plugin {
       const s=await this.snapshot();
       if(s.remote.scope!==old.remote.scope||s.remote.head!==old.remote.head||s.signature!==old.signature)C.fail('Файлы или ветка изменились после предпросмотра. Открой новый план.');
       if(s.actions.filter(a=>a.kind!=='same').length>C.MAX_CHANGES)C.fail('План слишком велик.');
-      for(const a of s.actions){const choice=decisions.get(a.path);if(choice&&(a.kind==='conflict'||a.kind==='missing')){
+      for(const a of s.actions){const choice=decisions.get(a.path);if(choice&&(a.kind==='conflict'||a.kind==='missing'||C.isDeletion(a))){
+        if(choice==='skip'&&C.isDeletion(a)){a.kind='missing';continue;}
         if((choice==='upload'&&a.local)||(choice==='download'&&a.remote))a.kind=choice;else C.fail('Недопустимое направление: '+a.path);
       }}
       await this.execute(s,false);
@@ -506,29 +538,32 @@ class GoSyncGitHub extends Plugin {
   }
   async auto(){if(this.busy||this.authState)return;await this.run(async()=>{
     const s=await this.snapshot();
-    if(s.remote.scope!==this.settings.readyScope||s.actions.some(a=>['conflict','missing','blocked'].includes(a.kind))||s.actions.filter(a=>a.kind!=='same').length>C.MAX_CHANGES){
+    if(s.remote.scope!==this.settings.readyScope||s.actions.some(a=>['conflict','missing','blocked'].includes(a.kind))||!C.autoDeletionSafe(s.actions,s.base,this.settings.automaticDeletes)||s.actions.filter(a=>a.kind!=='same').length>C.MAX_CHANGES){
       this.settings.automatic=false;await this.saveSettings();this.tell('Автосинхронизация приостановлена: проверь план вручную.');return;
     }
     await this.execute(s,true);
   });}
   async execute(s,automatic){
-    let up=0,down=0,conflicts=0,skips=0;
+    let up=0,down=0,conflicts=0,skips=0,deletedRemote=0,deletedLocal=0;
     this.ensureActive();
-    const uploads=s.actions.filter(a=>a.kind==='upload');
-    // All uploads become one new commit. No deletion and no force push.
+    const uploads=s.actions.filter(a=>a.kind==='upload'||a.kind==='delete-remote');
+    // Uploads and remote file deletions become a single fast-forward commit.
     const head=await s.remoteClient.publish(s.remote,uploads,s.local);
     this.settings.baselineScope=s.remote.scope;this.settings.baseline=[...s.base];
-    for(const a of uploads){s.base.set(a.path,a.local.hash);up++;}
+    for(const a of uploads){if(a.kind==='delete-remote'){s.base.delete(a.path);deletedRemote++;}else{s.base.set(a.path,a.local.hash);up++;}}
     this.settings.baseline=[...s.base];await this.saveSettings();
     for(const a of s.actions){
       this.ensureActive();
-      if(a.kind==='upload')continue;
+      if(a.kind==='upload'||a.kind==='delete-remote')continue;
       if(a.kind==='same'){s.base.set(a.path,a.local.hash);continue;}
       if(a.kind==='forget'){s.base.delete(a.path);continue;}
-      if(a.kind==='missing'||a.kind==='blocked'){skips++;continue;}
+      if(a.kind==='missing'||a.kind==='blocked'){if(a.kind==='missing'&&a.local&&a.remote===null&&a.local.hash!==a.base)conflicts++;else if(a.kind==='missing'&&a.remote&&a.local===null&&a.remote.hash!==a.base)conflicts++;skips++;continue;}
       await s.remoteClient.ensureHead(s.remote,head);
       if(a.kind==='conflict'){
         conflicts++;const bytes=await s.remoteClient.download(s.remote,a.remote,a.path);await s.local.saveBackup(a.path,bytes,a.remote.hash,'remote-conflict');
+      }else if(a.kind==='delete-local'){
+        if(a.remote||!a.local||a.local.hash!==a.base)C.fail('Небезопасное удаление: '+a.path);
+        await s.local.remove(a.path,a.local,()=>s.remoteClient.ensureHead(s.remote,head));s.base.delete(a.path);deletedLocal++;
       }else if(a.kind==='download'){
         const bytes=await s.remoteClient.download(s.remote,a.remote,a.path);await s.local.write(a.path,bytes,a.local);s.base.set(a.path,a.remote.hash);down++;
       }
@@ -537,7 +572,7 @@ class GoSyncGitHub extends Plugin {
     this.settings.baseline=[...s.base];
     if(!automatic&&!conflicts&&!skips)this.settings.readyScope=s.remote.scope;
     await this.saveSettings();
-    this.tell('Отправлено: '+up+', получено: '+down+', конфликтов: '+conflicts+', пропусков: '+skips+'.'+(up?' Создан 1 Git-коммит.':'')+(conflicts?' Копии: GO Sync Backups.':''));
+    this.tell('Отправлено: '+up+', получено: '+down+', удалено в GitHub: '+deletedRemote+', удалено на устройстве: '+deletedLocal+', конфликтов: '+conflicts+', пропусков: '+skips+'.'+(up||deletedRemote?' Создан 1 Git-коммит.':'')+(conflicts||deletedLocal||deletedRemote?' Копии: GO Sync Backups.':''));
   }
 }
 module.exports=GoSyncGitHub;
