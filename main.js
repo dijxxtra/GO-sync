@@ -114,6 +114,7 @@ const {requestUrl}=require('obsidian');
 const API='https://api.github.com';
 const API_VERSION='2026-03-10';
 const TOKEN_KEY='go-sync-github-session';
+let readNonce=0;
 const positiveId=n=>Number.isSafeInteger(n)&&n>0;
 const repoOK=r=>r?.private===true&&(!r.visibility||r.visibility==='private')&&!r.archived&&!r.disabled&&r.permissions?.push!==false&&positiveId(r.id)&&typeof r.name==='string'&&typeof r.owner?.login==='string'&&typeof r.default_branch==='string'&&r.default_branch.length>0;
 function errorText(e){return e instanceof Error?e.message:'Неизвестная ошибка.';}
@@ -136,6 +137,7 @@ class GitHub {
   }
   async api(path,method='GET',body,params={}){
     const headers={Accept:'application/vnd.github+json','X-GitHub-Api-Version':API_VERSION,Authorization:'Bearer '+await this.getToken()};
+    if(method==='GET'){headers['Cache-Control']='no-cache, no-store, max-age=0';headers.Pragma='no-cache';params={...params,_go_sync_read:Date.now()+'-'+(++readNonce)};}
     let r;try{r=await requestUrl({url:url(path,params),method,headers,contentType:body===undefined?undefined:'application/json',body:body===undefined?undefined:JSON.stringify(body),throw:false});}
     catch{C.fail('Сетевой сбой GitHub. Неизвестный результат записи: сначала повтори предпросмотр.');}
     if(r.status<200||r.status>=300){
@@ -246,7 +248,13 @@ class GitHub {
     await this.ensureHead(s);
     const ref=await this.api(base+'/git/refs/'+branchPath(s.branch),'PATCH',{sha:newHead,force:false});
     if(ref.object?.sha!==newHead)C.fail('GitHub не подтвердил новую вершину ветки.');
-    const confirmed=await this.head(r,s.branch);
+    let confirmed=await this.head(r,s.branch);
+    // A successful fast-forward PATCH can briefly precede propagation to read replicas.
+    // Retry only the known old SHA, never overwrite a competing commit.
+    for(let i=0;i<4&&confirmed===s.head;i++){
+      await new Promise(resolve=>setTimeout(resolve,300*(i+1)));
+      confirmed=await this.head(r,s.branch);
+    }
     if(confirmed!==newHead)C.fail('Ветка снова изменилась. Сформируй новый план.');
     return newHead;
   }

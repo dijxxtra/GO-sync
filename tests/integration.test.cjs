@@ -22,7 +22,7 @@ function world(){
   const repo={id:101,name:'notes',full_name:'owner/notes',owner:{login:'owner'},private:true,visibility:'private',default_branch:'main',permissions:{push:true}};
   const installation={id:20,repository_selection:'selected',permissions:{contents:'write'},suspended_at:null};
   const blobs=new Map(),trees=new Map(),commits=new Map(),calls=[];
-  let seq=100,head,initialized=false,commitCount=0,raceOnPatch=false,truncated=false;
+  let seq=100,head,initialized=false,commitCount=0,raceOnPatch=false,truncated=false,staleOnPatch=false,staleHead=null;
   const obj=()=>String(++seq).padStart(40,'0');
   async function addBlob(b){const sha=await C.gitHash(b);blobs.set(sha,b.slice(0));return sha;}
   async function init(){
@@ -41,14 +41,14 @@ function world(){
     return out;
   }
   async function requestUrl(req){
-    await init();const u=new URL(req.url),p=decodeURIComponent(u.pathname),method=req.method||'GET';calls.push({p,method,body:req.body});
+    await init();const u=new URL(req.url),p=decodeURIComponent(u.pathname),method=req.method||'GET';calls.push({p,method,body:req.body,nonce:u.searchParams.get('_go_sync_read')});
     assert.equal(u.hostname,'api.github.com');assert.equal(req.headers.Authorization,'Bearer mock-access');
     if(p==='/user')return response(200,{id:5,login:'owner'});
     if(p==='/user/installations')return response(200,{total_count:1,installations:[installation]});
     if(p==='/user/installations/20/repositories')return response(200,{total_count:1,repositories:[repo]});
     if(p==='/repos/owner/notes')return response(200,repo);
     const sub=p.replace('/repos/owner/notes','');
-    if(sub==='/git/ref/heads/main')return response(200,{ref:'refs/heads/main',object:{type:'commit',sha:head}});
+    if(sub==='/git/ref/heads/main'){const current=staleHead||head;staleHead=null;return response(200,{ref:'refs/heads/main',object:{type:'commit',sha:current}});}
     if(sub.startsWith('/git/commits/')&&method==='GET')return response(200,commits.get(sub.split('/').pop()));
     if(sub.startsWith('/git/trees/')&&method==='GET'){const m=trees.get(sub.split('/').pop());return response(200,{truncated,tree:treeView(m)});}
     if(sub.startsWith('/git/blobs/')&&method==='GET'){const sha=sub.split('/').pop(),b=blobs.get(sha);return response(200,{sha,size:b.byteLength,encoding:'base64',content:C.toBase64(b)});}
@@ -63,7 +63,7 @@ function world(){
       const j=JSON.parse(req.body);assert.equal(j.force,false);
       if(raceOnPatch){const competing=obj();commits.set(competing,{sha:competing,tree:commits.get(head).tree,parents:[head]});head=competing;}
       if(commits.get(j.sha)?.parents[0]!==head)return response(422,{message:'not fast-forward'});
-      head=j.sha;commitCount++;return response(200,{object:{sha:head}});
+      if(staleOnPatch)staleHead=head;head=j.sha;commitCount++;return response(200,{object:{sha:head}});
     }
     throw Error('Unsupported request '+method+' '+p);
   }
@@ -77,7 +77,7 @@ function world(){
     p.storeBundle({clientId:p.effectiveClientId(),access:'mock-access',refresh:'mock-refresh',expiresAt:Date.now()+3600000,refreshExpiresAt:Date.now()+10000000});
     p.alive=true;p.busy=false;p.authState=null;return p;
   }
-  return {device,repo,installation,calls,get commitCount(){return commitCount;},get head(){return head;},get tree(){return trees.get(commits.get(head).tree.sha);},race:()=>{raceOnPatch=true;},truncate:()=>{truncated=true;}};
+  return {device,repo,installation,calls,get commitCount(){return commitCount;},get head(){return head;},get tree(){return trees.get(commits.get(head).tree.sha);},race:()=>{raceOnPatch=true;},stale:()=>{staleOnPatch=true;},truncate:()=>{truncated=true;}};
 }
 async function sync(p){const s=await p.snapshot();await p.execute(s,false);return s;}
 async function file(p,name){return decode(await p.app.vault.readBinary(p.app.vault.getAbstractFileByPath(name)));}
@@ -121,3 +121,5 @@ test('token stored as secret, not in settings',async()=>{
   const w=world(),p=await w.device();await p.saveSettings();assert.equal(JSON.stringify(p.saved).includes('mock-refresh'),false);assert.equal(JSON.stringify(p.saved).includes('mock-access'),false);
 });
 
+
+test('successful ref update tolerates one stale read without another commit',async()=>{const w=world(),p=await w.device();await p.app.vault.createBinary('note.md',text('fresh'));w.stale();await sync(p);assert.equal(w.commitCount,1);assert.equal(await file(p,'note.md'),'fresh');assert.ok(w.tree.has('Vault/note.md'));const reads=w.calls.filter(x=>x.method==='GET');assert.ok(reads.every(x=>x.nonce));assert.equal(new Set(reads.map(x=>x.nonce)).size,reads.length);});
