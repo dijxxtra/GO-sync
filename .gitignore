@@ -1,0 +1,9 @@
+node_modules/
+data.json
+GO Sync Backups/
+*.local.json
+.env
+*.pem
+
+dist/
+GO-Sync-*.zip

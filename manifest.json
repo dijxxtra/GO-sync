@@ -1,0 +1,9 @@
+{
+  "id": "go-sync-github",
+  "name": "GO Sync GitHub",
+  "version": "0.1.0",
+  "minAppVersion": "1.11.4",
+  "description": "Two-way sync for personal Obsidian vaults using private GitHub repositories and device authorization.",
+  "author": "temtar",
+  "isDesktopOnly": false
+}

@@ -1,0 +1,2 @@
+.go-sync-status{color:var(--text-muted);font-size:var(--font-ui-small)}.go-sync-plan{max-height:48vh;overflow-y:auto;margin:.75em 0;border-top:1px solid var(--background-modifier-border)}.go-sync-row{overflow-wrap:anywhere;padding:5px 0;border-bottom:1px solid var(--background-modifier-border)}.go-sync-warning{color:var(--text-warning)}.go-sync-buttons{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.go-sync-code{font-size:2em;font-weight:700;letter-spacing:.14em;text-align:center;padding:10px;background:var(--background-secondary);border-radius:8px}
+
